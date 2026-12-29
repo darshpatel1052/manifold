@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      SOURCE: bc2c4a178ede13937321bcb36df1ccc05d154d0a
+      SOURCE: 893858e2c520f76fe6ec7d10102eaf8a019e3f25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
