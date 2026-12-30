@@ -9,7 +9,7 @@ permissions:
 
 concurrency:
   group: editor-previews
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -17,18 +17,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      FEEDBACK_SOURCE: 893858e2c520f76fe6ec7d10102eaf8a019e3f25
       THEMES_SOURCE: 42e5ef016a5551f6c5d091382976287eadec5eba
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.FEEDBACK_SOURCE }}
-          path: editor-feedback
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
           ref: ${{ env.THEMES_SOURCE }}
-          path: editor-themes
           persist-credentials: false
       - uses: emscripten-core/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984 # v16
         with:
@@ -36,38 +29,31 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - name: Build the two editor previews
-        shell: bash
+      - name: Build the WASM bindings
         run: |
+          test "$(git rev-parse HEAD)" = "$THEMES_SOURCE"
+          emcmake cmake -S . -B build -DCMAKE_BUILD_TYPE=MinSizeRel -DMANIFOLD_TEST=OFF -DMANIFOLD_PAR=OFF
+          cmake --build build --target js_deps --parallel 2
+      - name: Build the editor
+        working-directory: bindings/wasm
+        run: |
+          npm ci
+          npm run ci:editor
+          npm run build:editor
+      - name: Prepare the theme preview
+        run: |
+          preview=site/editor-themes
           mkdir -p site
-          for name in editor-feedback editor-themes; do
-            (
-              cd "$name"
-              emcmake cmake -S . -B build -DCMAKE_BUILD_TYPE=MinSizeRel -DMANIFOLD_TEST=OFF -DMANIFOLD_PAR=OFF
-              cmake --build build --target js_deps --parallel 2
-              cd bindings/wasm
-              npm ci
-              npm run ci:editor
-              npm run build:editor
-            )
-          done
-      - name: Prepare the previews
-        shell: bash
-        run: |
-          for name in editor-feedback editor-themes; do
-            source_sha=$(git -C "$name" rev-parse HEAD)
-            preview="site/$name"
-            cp -R "$name/bindings/wasm/examples/editor/dist" "$preview"
-            find "$preview" -name '*.map' -delete
-            grep -Fq "$source_sha" "$preview/assets/manifoldCAD.js"
-            test -s "$preview/runtime/v4/manifold.wasm"
-            cp "$name/LICENSE" "$preview/"
-            echo "https://github.com/$GITHUB_REPOSITORY/commit/$source_sha" > "$preview/source.txt"
-            for version in v3 v4 alpha; do
-              target="https://manifoldcad.org/docs/$version/jsuser/"
-              mkdir -p "$preview/docs/$version/jsuser"
-              printf '<!doctype html><meta http-equiv="refresh" content="0;url=%s"><title>ManifoldCAD documentation</title><a href="%s">Open documentation</a>\n' "$target" "$target" > "$preview/docs/$version/jsuser/index.html"
-            done
+          cp -R bindings/wasm/examples/editor/dist "$preview"
+          find "$preview" -name '*.map' -delete
+          grep -Fq "$THEMES_SOURCE" "$preview/assets/manifoldCAD.js"
+          test -s "$preview/runtime/v4/manifold.wasm"
+          cp LICENSE "$preview/"
+          echo "https://github.com/$GITHUB_REPOSITORY/commit/$THEMES_SOURCE" > "$preview/source.txt"
+          for version in v3 v4 alpha; do
+            target="https://manifoldcad.org/docs/$version/jsuser/"
+            mkdir -p "$preview/docs/$version/jsuser"
+            printf '<!doctype html><meta http-equiv="refresh" content="0;url=%s"><title>ManifoldCAD documentation</title><a href="%s">Open documentation</a>\n' "$target" "$target" > "$preview/docs/$version/jsuser/index.html"
           done
           echo '<!doctype html><meta http-equiv="refresh" content="0;url=./editor-themes/"><title>ManifoldCAD preview</title><a href="./editor-themes/">Open the editor preview</a>' > site/index.html
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
