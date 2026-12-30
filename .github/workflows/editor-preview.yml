@@ -17,6 +17,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
+      IMPORT_SOURCE: ab4ad70f451cf2f7379dfb04cb4f5dbd0a42544b
       THEMES_SOURCE: 42e5ef016a5551f6c5d091382976287eadec5eba
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,6 +57,72 @@ jobs:
             printf '<!doctype html><meta http-equiv="refresh" content="0;url=%s"><title>ManifoldCAD documentation</title><a href="%s">Open documentation</a>\n' "$target" "$target" > "$preview/docs/$version/jsuser/index.html"
           done
           echo '<!doctype html><meta http-equiv="refresh" content="0;url=./editor-themes/"><title>ManifoldCAD preview</title><a href="./editor-themes/">Open the editor preview</a>' > site/index.html
+      - name: Check out the shared workspace Import preview
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.IMPORT_SOURCE }}
+          path: import-source
+          persist-credentials: false
+      - name: Build the Import preview
+        working-directory: import-source
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$IMPORT_SOURCE"
+          emcmake cmake -S . -B build -DCMAKE_BUILD_TYPE=MinSizeRel -DMANIFOLD_TEST=OFF -DMANIFOLD_PAR=OFF
+          cmake --build build --target js_deps --parallel 2
+          cd bindings/wasm
+          npm ci
+          npm run ci:editor
+          npm run build:editor
+      - name: Add the editor and shared Gear Bearing sample
+        shell: bash
+        run: |
+          preview=site/editor-import
+          cp -R import-source/bindings/wasm/examples/editor/dist "$preview"
+          find "$preview" -name '*.map' -delete
+          grep -Fq "$IMPORT_SOURCE" "$preview/assets/manifoldCAD.js"
+          grep -Fq 'id="import"' "$preview/index.html"
+          test -s "$preview/runtime/v4/manifold.wasm"
+          cp import-source/LICENSE "$preview/"
+          echo "https://github.com/$GITHUB_REPOSITORY/commit/$IMPORT_SOURCE" > "$preview/source.txt"
+          for version in v3 v4 alpha; do
+            target="https://manifoldcad.org/docs/$version/jsuser/"
+            mkdir -p "$preview/docs/$version/jsuser"
+            printf '<!doctype html><meta http-equiv="refresh" content="0;url=%s"><title>ManifoldCAD documentation</title><a href="%s">Open documentation</a>\n' "$target" "$target" > "$preview/docs/$version/jsuser/index.html"
+          done
+          node --input-type=commonjs <<'NODE'
+          const fs = require('node:fs');
+          const zlib = require('node:zlib');
+          function makeDemo(menu) {
+            const source = name => {
+              const item = menu.find(x => x.name === name);
+              if (!item || typeof item.source !== 'string') throw Error('Missing example ' + name);
+              return item.source;
+            };
+            const original = source('Gear Bearing');
+            const marker = /const\s+planets\s*=\s*5\s*;/;
+            if (!marker.test(original) || !original.includes('./involute-gear-library')) {
+              throw Error('Unexpected v4 Gear Bearing source');
+            }
+            const main = "import {planets} from './gear-settings';\n\n" +
+              original.replace(marker, "console.log('Planet gears: ' + planets);");
+            const files = {
+              'Bearing': main,
+              'gear-settings': '// Number of planet gears around the sun gear.\nexport const planets = 5;\n',
+              'involute-gear-library': source('involute-gear-library')
+            };
+            const payload = '<workspace>' + JSON.stringify({entry:'Bearing', files});
+            const link = '../#v=4&z=' + zlib.deflateSync(Buffer.from(payload)).toString('base64url');
+            const href = link.replaceAll('&', '&amp;');
+            return '<!doctype html><meta charset="utf-8"><title>Gear Bearing · ManifoldCAD</title>' +
+              '<meta http-equiv="refresh" content="0;url=' + href + '">' +
+              '<a href="' + href + '">Open the shared Gear Bearing workspace</a>\n';
+          }
+          const root = 'site/editor-import/';
+          const menu = JSON.parse(fs.readFileSync(root + 'runtime/v4/examples.json', 'utf8'));
+          fs.mkdirSync(root + 'demo', {recursive:true});
+          fs.writeFileSync(root + 'demo/index.html', makeDemo(menu));
+          NODE
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: site
