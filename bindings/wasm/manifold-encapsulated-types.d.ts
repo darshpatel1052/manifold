@@ -665,7 +665,7 @@ export class Manifold {
    * or strictly below the level throughout the box. Return false if unsure.
    * Skipping a crossing can omit geometry or cause an InvalidConstruction
    * error.
-   * @group Constructors
+   * @group Functions
    */
   static levelSet(
       sdf: (point: Vec3) => number, bounds: Box, edgeLength: number,
@@ -685,7 +685,7 @@ export class Manifold {
    * @param edgeLength See levelSet().
    * @param level See levelSet().
    * @param tolerance See levelSet().
-   * @group Constructors
+   * @group Functions
    */
   static levelSetBatch(
       sdf: (points: Float64Array, values: Float64Array, count: number) => void,
@@ -771,7 +771,7 @@ export class Manifold {
    * transform() to preserve smoothing under an affine change.
    *
    * @param warpFunc A function that modifies a given vertex position.
-   * @group Transformations
+   * @group Functions
    */
   warp(warpFunc: (vert: Vec3) => void): Manifold;
 
@@ -780,6 +780,7 @@ export class Manifold {
    * (length = count * 3) and may modify it in-place. Clears smoothing tangents
    * and recorded-normal flags while preserving property values, and throws
    * like warp().
+   * @group Functions
    */
   warpBatch(warpFunc: (verts: Float64Array, count: number) => void): Manifold;
 
@@ -790,6 +791,9 @@ export class Manifold {
    * uses standard vertex normal properties to define the tangent vectors. Fewer
    * than three properties count as missing normals. Any vertex where multiple
    * normals exist and don't agree will result in a sharp edge.
+   *
+   * The normals are read in the current frame of this Manifold. They only
+   * follow earlier transforms if they were recorded, see flagNormals().
    * @group Smoothing
    */
   smoothByNormals(): Manifold;
@@ -880,9 +884,8 @@ export class Manifold {
    *
    * Normals are stored in the first three extra property channels. The
    * Manifold records them so a subsequent getMesh() returns world-frame
-   * normals. Normals supplied by setProperties() are not recorded; use this
-   * instead of setProperties() on every operand when normals must follow
-   * transforms.
+   * normals. To record normals written with setProperties(), use
+   * flagNormals().
    *
    * @param minSharpAngle Any edges with angles greater than this value will
    * remain sharp, getting different normal vector properties on each side of
@@ -892,6 +895,24 @@ export class Manifold {
    * @group Properties
    */
   calculateNormals(minSharpAngle?: number): Manifold;
+
+  /**
+   * Sets whether the first three extra property channels are recorded as vertex
+   * normals. No property values change. Recorded normals follow transforms and
+   * Booleans, while other properties do not.
+   *
+   * calculateNormals() already records the normals it writes. Use this for
+   * normals that you write with setProperties(), before any transform they
+   * should follow. They should be outward unit vectors in the current frame of
+   * this Manifold, or zero if missing.
+   *
+   * This does nothing if there are fewer than three extra property channels.
+   *
+   * @param hasNormals True to record the channels as normals, false to treat
+   * them as ordinary properties.
+   * @group Properties
+   */
+  flagNormals(hasNormals: boolean): Manifold;
 
   // Boolean Operations
 
@@ -1028,7 +1049,7 @@ export class Manifold {
    *     scale of zero is fine, but a pose that mirrors throws an error with the
    *     code InvalidConstruction. For a closed loop, repeat the first pose at
    *     the end.
-   * @group Boolean
+   * @group Functions
    */
   sweep(path: readonly Readonly<Mat4>[]): Manifold;
 
@@ -1053,7 +1074,7 @@ export class Manifold {
    * @param warpFunc A function that modifies a given vertex position. It also
    *     gets the time from 0 to 1. A solid that is inside out as a whole at one
    *     of the times throws an error with the code InvalidConstruction.
-   * @group Boolean
+   * @group Functions
    */
   sweep(numSteps: number, warpFunc: (vert: Vec3, time: number) => void):
       Manifold;
@@ -1062,7 +1083,7 @@ export class Manifold {
    * Batch version of sweep() with a function. The callback is called once for
    * each time. It receives a flat array of xyzxyz... (length = count * 3) and
    * may modify it in-place.
-   * @group Boolean
+   * @group Functions
    */
   sweepBatch(
       numSteps: number,
@@ -1089,7 +1110,7 @@ export class Manifold {
    * volume, and calling this again can change the mesh there. Parts of less
    * than about 100 times the precision can get lost.
    *
-   * @group Boolean
+   * @group Cleanup
    */
   removeOverlaps(): Manifold;
 
@@ -1220,7 +1241,7 @@ export class Manifold {
    *
    * @param tolerance Simplification tolerance, lower-bounded by the manifold's
    *     epsilon.
-   * @group Transformations
+   * @group Cleanup
    */
   simplify(tolerance?: number): Manifold;
 
@@ -1228,7 +1249,7 @@ export class Manifold {
    * Returns a copy of the manifold with all degenerate triangles removed, as
    * well as collapsing coplanar edges that are not important boundaries.
    *
-   * @group Transformations
+   * @group Cleanup
    */
   removeDegenerates(): Manifold;
 
@@ -1279,7 +1300,7 @@ export class Manifold {
    * @param endpoint The end point of the ray segment.
    * @returns Array of RayHit sorted by distance, empty on miss.
    *
-   * @group Spatial Queries
+   * @group Measurement
    */
   rayCast(origin: Vec3, endpoint: Vec3): RayHit[];
 
@@ -1287,7 +1308,7 @@ export class Manifold {
    * Returns the closest surface point for each query point, in input order.
    * The distance is infinite for an empty manifold or a non-finite point.
    *
-   * @group Spatial Queries
+   * @group Measurement
    */
   nearestPoint(points: Vec3[]): RayHit[];
 
@@ -1299,7 +1320,7 @@ export class Manifold {
    *
    * @param points The 3D query points.
    *
-   * @group Spatial Queries
+   * @group Measurement
    */
   windingNumber(points: Vec3[]): number[];
 
@@ -1372,8 +1393,8 @@ export class Manifold {
    * property channels contain world-frame normals. Non-original results
    * normalize them for graphics output. Unflagged values in those channels are
    * ordinary properties. To have normals follow transforms, call
-   * calculateNormals() on every operand or import a Mesh with runFlags bit 1
-   * set.
+   * calculateNormals() or flagNormals() on every operand, or import a Mesh with
+   * runFlags bit 1 set.
    * @group Input & Output
    */
   getMesh(): Mesh;
@@ -1404,6 +1425,7 @@ export class Manifold {
    *     manifolds. Ensure separate IDs are used for mesh inputs containing
    *     properties, generally by calling this function without arguments just
    *     after construction.
+   * @group Properties
    */
   asOriginal(id?: number): Manifold;
 
@@ -1412,7 +1434,7 @@ export class Manifold {
    * by product manifolds. If this manifold is a product, this
    * returns -1.
    *
-   * @group Mesh ID
+   * @group Properties
    */
   originalID(): number;
 
@@ -1421,7 +1443,7 @@ export class Manifold {
    * triangles that can be looked up after further operations. Assign to
    * Mesh.runOriginalID vector.
    *
-   * @group Mesh ID
+   * @group Properties
    */
   static reserveIDs(count: number): number;
 
@@ -1635,9 +1657,9 @@ export class Mesh {
 
   /**
    * Returns true if the first three extra-property channels of this run
-   * carry world-frame vertex normals (set by `calculateNormals()` and
-   * round-tripped via `runFlags` bit 1). Consumers should treat the slot
-   * as normals and skip re-applying `runTransform` to it.
+   * carry world-frame vertex normals (set by `calculateNormals()` or
+   * `flagNormals()` and round-tripped via `runFlags` bit 1). Consumers should
+   * treat the slot as normals and skip re-applying `runTransform` to it.
    *
    * hasNormals is per-run, so different runs may set it differently.
    * Behavior is undefined when a single propVert is shared by triangles

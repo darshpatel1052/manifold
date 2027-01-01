@@ -50,12 +50,8 @@ bool SameMeshPayload(const MeshGL64& a, const MeshGL64& b) {
 }
 
 template <typename T>
-int NumUnique(const std::vector<T>& in) {
-  std::set<int> unique;
-  for (const T& v : in) {
-    unique.emplace(v);
-  }
-  return unique.size();
+size_t NumUnique(const std::vector<T>& in) {
+  return std::set<T>(in.begin(), in.end()).size();
 }
 
 // A disjoint Union of a CubeSTL (no hasNormals) and a Sphere with
@@ -578,6 +574,15 @@ TEST(Manifold, ErrorPropagationCalculateNormals) {
             Manifold::Error::NonFiniteVertex);
 }
 
+TEST(Manifold, ErrorPropagationFlagNormals) {
+  MeshGL in = TetGL();
+  in.vertProperties[2 * 3 + 1] = NAN;
+  Manifold errored(in);
+  ASSERT_EQ(errored.Status(), Manifold::Error::NonFiniteVertex);
+  EXPECT_EQ(errored.FlagNormals(true).Status(),
+            Manifold::Error::NonFiniteVertex);
+}
+
 TEST(Manifold, NormalsCavity) {
   // The #1712 repro: inner-sphere normals from a Boolean diff should point
   // toward the origin (outward from the surrounding solid).
@@ -859,49 +864,75 @@ TEST(Manifold, NormalsSharedPropVertMixedFlagsUndefined) {
   EXPECT_GT(run1Bad, 0);
 }
 
-TEST(Manifold, GetNormalUnflaggedMeshFrame) {
-  // A hand-built MeshGL without hasNormals stores slot 0..2 in the mesh frame.
-  // Recompose those values with the run transform before smoothing.
-  const Manifold rotated =
-      Manifold::Cube({1, 1, 1}, true).Rotate(30, 45, 0).CalculateNormals();
-  MeshGL gl_modern = rotated.GetMeshGL();
-  ASSERT_GT(gl_modern.NumRun(), 0u);
-  ASSERT_TRUE(gl_modern.HasNormals(0));
-
-  MeshGL gl_mesh_frame = gl_modern;
-  std::vector<bool> visited(gl_mesh_frame.NumVert(), false);
-  for (size_t run = 0; run < gl_mesh_frame.NumRun(); ++run) {
-    // Convert world-frame values to the input mesh frame for this run.
-    const mat3 fwd =
-        la::inverse(la::transpose(mat3(gl_mesh_frame.GetRunTransform(run)))) *
-        (gl_mesh_frame.Backside(run) ? -1.0 : 1.0);
-    const mat3 inv = la::inverse(fwd);
-    for (uint32_t* itr =
-             gl_mesh_frame.triVerts.data() + gl_mesh_frame.runIndex[run];
-         itr < gl_mesh_frame.triVerts.data() + gl_mesh_frame.runIndex[run + 1];
-         ++itr) {
-      const uint32_t v = *itr;
-      if (visited[v]) continue;
-      visited[v] = true;
-      vec3 n(gl_mesh_frame.vertProperties[v * gl_mesh_frame.numProp + 3],
-             gl_mesh_frame.vertProperties[v * gl_mesh_frame.numProp + 4],
-             gl_mesh_frame.vertProperties[v * gl_mesh_frame.numProp + 5]);
-      n = inv * n;
-      gl_mesh_frame.vertProperties[v * gl_mesh_frame.numProp + 3] = n.x;
-      gl_mesh_frame.vertProperties[v * gl_mesh_frame.numProp + 4] = n.y;
-      gl_mesh_frame.vertProperties[v * gl_mesh_frame.numProp + 5] = n.z;
+TEST(Manifold, FlagNormals) {
+  // Radial normals should stay radial about the moved center, also on the
+  // inside of a cavity, and the other channel should not change.
+  const Manifold ball =
+      Manifold::Sphere(1)
+          .SetProperties(4,
+                         [](double* newProp, vec3 pos, const double*) {
+                           const vec3 normal = la::normalize(pos);
+                           for (const int i : {0, 1, 2}) newProp[i] = normal[i];
+                           newProp[3] = 10;
+                         })
+          .FlagNormals(true);
+  const vec3 center(1, 2, 3);
+  const Manifold moved = ball.Rotate(20, 40, 60).Translate(center);
+  const Manifold hollow =
+      Manifold::Cube(vec3(4), true).Translate(center).CalculateNormals() -
+      moved;
+  for (const bool inside : {false, true}) {
+    const MeshGL64 mesh = (inside ? hollow : moved).GetMeshGL64();
+    size_t numBall = 0;
+    for (size_t run = 0; run < mesh.NumRun(); ++run)
+      EXPECT_TRUE(mesh.HasNormals(run));
+    for (const size_t vert : mesh.triVerts) {
+      const double* v = &mesh.vertProperties[vert * mesh.numProp];
+      const vec3 r = vec3(v[0], v[1], v[2]) - center;
+      if (la::length(r) > 1.5) continue;  // the cube
+      ++numBall;
+      const vec3 expected = la::normalize(r) * (inside ? -1.0 : 1.0);
+      EXPECT_NEAR(la::length(vec3(v[3], v[4], v[5]) - expected), 0, 1e-9);
+      EXPECT_EQ(v[6], 10);
     }
-    gl_mesh_frame.runFlags[run] &= ~uint8_t(2);
+    EXPECT_EQ(numBall, 3 * ball.NumTri());
   }
-  ASSERT_FALSE(gl_mesh_frame.HasNormals(0));
+}
 
-  Manifold m_modern(gl_modern);
-  Manifold m_mesh_frame(gl_mesh_frame);
+TEST(Manifold, FlagNormalsFalse) {
+  // Without the flag, a rotation leaves the values alone, in every run.
+  const Manifold source = (Manifold::Sphere(1, {16}).AsOriginal() +
+                           Manifold::Cube().Translate({3, 0, 0}).AsOriginal())
+                              .CalculateNormals();
+  const Manifold rotated = source.FlagNormals(false).Rotate(20, 40, 60);
+  const MeshGL64 before = source.GetMeshGL64();
+  const MeshGL64 after = rotated.GetMeshGL64();
+  const MeshGL64 reflagged = rotated.FlagNormals(true).GetMeshGL64();
+  ASSERT_EQ(after.NumRun(), 2);
+  for (const size_t run : {0, 1}) {
+    EXPECT_TRUE(before.HasNormals(run));
+    EXPECT_FALSE(after.HasNormals(run));
+    EXPECT_TRUE(reflagged.HasNormals(run));
+  }
+  ASSERT_EQ(after.vertProperties.size(), before.vertProperties.size());
+  for (size_t v = 0; v < after.NumVert(); ++v)
+    for (const int i : {3, 4, 5})
+      EXPECT_NEAR(after.vertProperties[v * after.numProp + i],
+                  before.vertProperties[v * before.numProp + i], 1e-12);
+}
 
-  Manifold sm_modern = m_modern.SmoothByNormals().Refine(4);
-  Manifold sm_mesh_frame = m_mesh_frame.SmoothByNormals().Refine(4);
-  EXPECT_NEAR(sm_modern.Volume(), sm_mesh_frame.Volume(), 1e-4);
-  EXPECT_NEAR(sm_modern.SurfaceArea(), sm_mesh_frame.SurfaceArea(), 1e-4);
+TEST(Manifold, FlagNormalsTooFewChannels) {
+  for (const int numProp : {0, 2}) {
+    const Manifold source = Manifold::Cube().SetProperties(
+        numProp, [numProp](double* newProp, vec3 pos, const double*) {
+          for (int i = 0; i < numProp; ++i) newProp[i] = pos[i];
+        });
+    const Manifold flagged = source.FlagNormals(true);
+    EXPECT_EQ(flagged.Status(), Manifold::Error::NoError);
+    EXPECT_TRUE(SameMeshPayload(flagged.GetMeshGL64(), source.GetMeshGL64()));
+    // Channels added later must not count as normals either.
+    EXPECT_FALSE(flagged.SetProperties(3, nullptr).GetMeshGL64().HasNormals(0));
+  }
 }
 
 TEST(Manifold, MixedNormalsDefaultIDRoundTrip) {
@@ -1699,6 +1730,14 @@ TEST(Manifold, Decompose) {
   }
 
   RelatedGL(manifolds, input);
+}
+
+TEST(Manifold, DecomposeTranslatedVug) {
+  const Manifold hollow =
+      Manifold::Cube(vec3(16), true) - Manifold::Cube(vec3(4), true);
+  const auto parts = hollow.Translate({8388608, 0, 0}).Decompose();
+  ASSERT_EQ(parts.size(), 1);
+  EXPECT_NEAR(parts[0].Volume(), 4032, 1e-6);
 }
 
 TEST(Manifold, DecomposeGroupsEnclosedNegativeVolume) {
@@ -2978,6 +3017,56 @@ TEST(Manifold, FromMeshGLIndexed) {
     ASSERT_EQ(m.NumTri(), indexed.NumTri());
     ASSERT_EQ(m.NumVert(), indexed.NumVert());
     ASSERT_EQ(m.Genus(), 0);
+  }
+}
+
+TEST(Manifold, ExportSharpConeTip) {
+  constexpr int kSides = 4096;
+  const Manifold cone =
+      Manifold::Cylinder(1, 1, 0, {kSides}).CalculateNormals(0);
+  auto check = [&](const auto& mesh) {
+    // Each side needs its own normal at the tip.
+    std::vector<size_t> tips;
+    for (const size_t v : mesh.triVerts) {
+      if (mesh.GetVertPos(v).z == 1) tips.push_back(v);
+    }
+    ASSERT_EQ(tips.size(), kSides);
+    EXPECT_EQ(NumUnique(tips), kSides);
+
+    // Splits merge into the first tip in triangle order.
+    ASSERT_EQ(mesh.mergeFromVert.size(), mesh.mergeToVert.size());
+    std::vector<size_t> splits;
+    for (size_t i = 0; i < mesh.mergeFromVert.size(); ++i) {
+      if (mesh.mergeToVert[i] == tips.front())
+        splits.push_back(mesh.mergeFromVert[i]);
+    }
+    EXPECT_EQ(splits, std::vector<size_t>(tips.begin() + 1, tips.end()));
+  };
+  check(cone.GetMeshGL());
+  check(cone.GetMeshGL64());
+}
+
+TEST(Manifold, ExportSharedCutFaceProperty) {
+  // The uncolored cutter contributes one zero-filled property row shared
+  // by the four corners of the cut face. Export the colored faces first.
+  const Manifold cube = WithPositionColors(Manifold::Cube());
+  const Manifold cutter = Manifold::Cube().AsOriginal().Translate({0, 0, 0.5});
+  const MeshGL mesh = (cube - cutter).GetMeshGL();
+
+  ASSERT_EQ(mesh.numProp, 6u);
+  ASSERT_EQ(mesh.NumRun(), 2u);
+  const std::vector<uint32_t> cut(mesh.triVerts.begin() + mesh.runIndex[1],
+                                  mesh.triVerts.end());
+  EXPECT_EQ(NumUnique(cut), 4);
+  ASSERT_EQ(mesh.mergeFromVert.size(), 4u);
+  ASSERT_EQ(mesh.mergeToVert.size(), 4u);
+  EXPECT_EQ(NumUnique(mesh.mergeToVert), 4);
+  for (size_t i = 0; i < mesh.mergeFromVert.size(); ++i) {
+    const auto from = mesh.mergeFromVert[i];
+    const auto to = mesh.mergeToVert[i];
+    EXPECT_EQ(mesh.GetVertPos(from), mesh.GetVertPos(to));
+    EXPECT_EQ(mesh.vertProperties[from * mesh.numProp + 5], 0);
+    EXPECT_EQ(mesh.vertProperties[to * mesh.numProp + 5], 0.5);
   }
 }
 

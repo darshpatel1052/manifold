@@ -21,7 +21,7 @@ import 'monaco-editor/esm/vs/editor/standalone/browser/standalone-tokens.css';
 import esbuildWasmUrl from 'esbuild-wasm/esbuild.wasm?url';
 import manifoldWasmUrl from 'manifold-3d/manifold.wasm?url';
 import manifoldWorkerUrl from 'manifold-cad/lib/worker.bundled.js?worker&url';
-import {Box3, BufferGeometry, CanvasTexture, Float32BufferAttribute, Group, LineBasicMaterial, LineSegments, Mesh, MeshBasicMaterial, PlaneGeometry, SkinnedMesh,} from 'three';
+import {Box3, BufferGeometry, CanvasTexture, CustomBlending, Float32BufferAttribute, Group, LineBasicMaterial, LineSegments, Mesh, MeshBasicMaterial, OneFactor, OneMinusDstAlphaFactor, PlaneGeometry, SkinnedMesh} from 'three';
 
 import {collectFiles, decodeWorkspace, encodeWorkspace, freeSuffix, localImports, planImport, standsAlone, WORKSPACE_START} from './workspace.js';
 
@@ -144,20 +144,27 @@ const editing = new Promise(resolve => {
 });
 firstLoad.then(startEditing);
 
+// Resolves when the first run ends so the compiler prefetch waits for it.
+let endFirstRun;
+const firstRun = new Promise(resolve => {
+  endFirstRun = resolve;
+});
+
 // The files the runtimes' workers load, which the page has no record of.
-const workerFiles = new Set([esbuildWasmUrl]);
+const workerFiles = new Set();
+
+const fetched = new Set();
+function fetchAgain(name) {
+  const {href} = new URL(name, window.location.href);
+  if (fetched.has(href) || !href.startsWith(siteRoot.href)) return;
+  fetched.add(href);
+  fetch(href).catch(() => {});
+}
 
 // What a first visit loads before the service worker takes over is not in its
 // cache. Fetch it again, now through the service worker. The browser still has
 // these files, so they are not downloaded twice.
 function cacheLoadedFiles() {
-  const fetched = new Set();
-  const fetchAgain = name => {
-    const {href} = new URL(name, window.location.href);
-    if (fetched.has(href) || !href.startsWith(siteRoot.href)) return;
-    fetched.add(href);
-    fetch(href).catch(() => {});
-  };
   workerFiles.forEach(fetchAgain);
   new PerformanceObserver(list => {
     for (const {name, workerStart} of list.getEntries()) {
@@ -205,14 +212,23 @@ if (navigator.serviceWorker) {
             .catch(error => {
               console.error('Service worker registration failed:', error);
             });
+    const cacheCompiler = () => {
+      firstRun
+          .then(async () => {
+            if (!await caches.match(esbuildWasmUrl)) fetchAgain(esbuildWasmUrl);
+          })
+          .catch(() => {});
+    };
     if (navigator.serviceWorker.controller) {
+      cacheCompiler();
       register();
     } else {
       // A first visit. Installing the service worker downloads the app shell.
       // Another tab's can take over earlier, while this one is still loading.
-      navigator.serviceWorker.addEventListener(
-          'controllerchange', () => firstLoad.then(cacheLoadedFiles),
-          {once: true});
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        firstLoad.then(cacheLoadedFiles);
+        cacheCompiler();
+      }, {once: true});
       firstLoad.then(register);
     }
   }
@@ -243,7 +259,6 @@ let monacoNavigationPromise = null;
 let monacoContributionsReady = false;
 let autoTypings = null;
 let autoTypingsPromise = null;
-let esbuildWasmPreloadPromise = null;
 let updateTypeIndicator = () => {};
 
 function memoizeAsync(loadFn, {resetOnReject = false} = {}) {
@@ -867,6 +882,7 @@ function addEdit(button) {
   const label = button.firstChild;
   const trash = addIcon(button);
   trash.classList.add('trash');
+  trash.setAttribute('aria-label', 'Delete script');
   let lastClick = 0;
 
   trash.onclick = function(event) {
@@ -1294,9 +1310,53 @@ async function createEditor() {
     }
   };
 
+  // Keep Monaco's built-in light syntax and selection colours.
+  monaco.editor.defineTheme('manifold-light', {
+    base: 'vs',
+    inherit: true,
+    rules: [],
+    colors: {
+      'editor.lineHighlightBackground': '#F7F4F9',
+      'editor.lineHighlightBorder': '#00000000',
+      'editorLineNumber.activeForeground': '#57386D',
+      'scrollbarSlider.background': '#62497559',
+      'scrollbarSlider.hoverBackground': '#624975A6',
+      'scrollbarSlider.activeBackground': '#624975D9',
+    },
+  });
+  monaco.editor.defineTheme('manifold-dark', {
+    base: 'vs-dark',
+    inherit: true,
+    rules: [
+      {token: 'comment', foreground: '9DCD90'},
+      {token: 'keyword', foreground: '99BAFF'},
+      {token: 'type.identifier', foreground: '7ADEE2'},
+      {token: 'string', foreground: 'FFACAC'},
+      {token: 'number', foreground: '86D5B4'},
+    ],
+    colors: {
+      'editor.background': '#1C1C1C',
+      'editor.foreground': '#F6F6F6',
+      'editorLineNumber.foreground': '#B9B9B9',
+      'editor.lineHighlightBackground': '#28232C',
+      'editor.lineHighlightBorder': '#00000000',
+      'editorLineNumber.activeForeground': '#E1C8F1',
+      'scrollbarSlider.background': '#C4ADCF59',
+      'scrollbarSlider.hoverBackground': '#C4ADCFA6',
+      'scrollbarSlider.activeBackground': '#C4ADCFD9',
+      'editor.selectionBackground': '#304463',
+      'editor.inactiveSelectionBackground': '#333D4D',
+      'editorBracketHighlight.foreground1': '#99BAFF',
+      'editorBracketHighlight.foreground2': '#A3D689',
+      'editorBracketHighlight.foreground3': '#BDADFF',
+    },
+  });
+
   editor = monaco.editor.create(document.getElementById('editor'), {
     language: 'typescript',
-    theme: 'vs',
+    theme: editorTheme(),
+    renderLineHighlight: 'all',
+    renderLineHighlightOnlyWhenFocus: true,
     automaticLayout: true,
     minimap: {enabled: false},
     quickSuggestions: true,
@@ -1643,6 +1703,7 @@ function play() {
   mv.play();
   playButton.classList.remove('play');
   playButton.classList.add('pause');
+  playButton.setAttribute('aria-label', 'Pause animation');
   paused = false;
   scrubber.classList.add('hide');
 }
@@ -1651,6 +1712,7 @@ function pause() {
   mv.pause();
   playButton.classList.remove('pause');
   playButton.classList.add('play');
+  playButton.setAttribute('aria-label', 'Play animation');
   paused = true;
   scrubber.max = mv.duration;
   scrubber.value = mv.currentTime;
@@ -1681,11 +1743,8 @@ edgeToggle.addEventListener('click', () => {
 });
 
 function syncEdgeToggleButton() {
-  if (showEdges) {
-    edgeToggle.classList.add('green');
-  } else {
-    edgeToggle.classList.remove('green');
-  }
+  edgeToggle.setAttribute('aria-pressed', String(showEdges));
+  edgeToggle.classList.toggle('green', showEdges);
 }
 
 function setEdgesVisible(visible) {
@@ -1734,10 +1793,66 @@ function setEdgesVisible(visible) {
   scene.queueRender?.();
 }
 
-// Orientation Grid --------------------------------------------------
 const ORIENTATION_GRID_FLAG = '__isOrientationGrid';
 const ORIENTATION_GRID_KEY = '__orientationGrid';
 
+// Appearance ---------------------------------------------------------
+const themeKey = 'manifoldcad-theme';
+const systemDark = matchMedia('(prefers-color-scheme: dark)');
+const themeButton = document.querySelector('#theme');
+const isDark = () => document.documentElement.dataset.theme === 'dark';
+const editorTheme = () => isDark() ? 'manifold-dark' : 'manifold-light';
+const axisLabelColor = () => isDark() ? 0xffffff : 0x000000;
+
+function syncAppearance() {
+  themeButton.setAttribute('aria-pressed', String(isDark()));
+  themeButton.title =
+      isDark() ? 'Switch to light theme' : 'Switch to dark theme';
+  document.querySelector('meta[name="theme-color"]').content =
+      getComputedStyle(document.querySelector('.header')).backgroundColor;
+  if (editor) monaco.editor.setTheme(editorTheme());
+
+  // Only the labels sit outside the fixed grid on the page background.
+  const grid = (scene.model ?? scene).userData[ORIENTATION_GRID_KEY];
+  if (!grid) return;
+  for (const child of grid.children) {
+    if (child.userData.isAxisLabel)
+      child.material.color.setHex(axisLabelColor());
+  }
+  scene.queueRender?.();
+}
+
+function restoreTheme() {
+  let choice;
+  try {
+    choice = localStorage.getItem(themeKey);
+  } catch {
+    // Use the system preference when storage is unavailable.
+  }
+  document.documentElement.dataset.theme =
+      choice === 'dark' || choice === 'light' ? choice :
+      systemDark.matches                      ? 'dark' :
+                                                'light';
+  syncAppearance();
+}
+
+themeButton.addEventListener('click', () => {
+  const theme = isDark() ? 'light' : 'dark';
+  document.documentElement.dataset.theme = theme;
+  try {
+    localStorage.setItem(themeKey, theme);
+  } catch {
+    // A full store should not prevent changing this tab.
+  }
+  syncAppearance();
+});
+systemDark.addEventListener('change', restoreTheme);
+window.addEventListener('storage', event => {
+  if (event.key === themeKey || event.key === null) restoreTheme();
+});
+syncAppearance();
+
+// Orientation Grid --------------------------------------------------
 function ceilNiceNumber(value) {
   const positiveValue = Math.max(value, 1e-9);
   const exponent = Math.ceil(Math.log10(positiveValue));
@@ -1768,7 +1883,7 @@ function createAxisLabelMesh(text, size) {
   if (!context) return null;
 
   context.clearRect(0, 0, 2 * canvasSize, canvasSize);
-  context.fillStyle = 'rgba(0,0,0,0.8)';
+  context.fillStyle = 'rgba(255,255,255,0.8)';
   context.textAlign = 'center';
   context.textBaseline = 'middle';
 
@@ -1784,6 +1899,7 @@ function createAxisLabelMesh(text, size) {
   const texture = new CanvasTexture(canvas);
   texture.needsUpdate = true;
   const material = new MeshBasicMaterial({
+    color: axisLabelColor(),
     map: texture,
     transparent: true,
     side: 2,
@@ -1792,6 +1908,7 @@ function createAxisLabelMesh(text, size) {
   });
   const mesh = new Mesh(new PlaneGeometry(2 * size, size), material);
   mesh.userData[ORIENTATION_GRID_FLAG] = true;
+  mesh.userData.isAxisLabel = true;
   mesh.rotation.x = -Math.PI / 2;
   return mesh;
 }
@@ -1882,9 +1999,14 @@ function updateOrientationGrid() {
   const gridPlane = new Mesh(
       new PlaneGeometry(maxGridDimension, maxGridDimension),
       new MeshBasicMaterial({
-        color: 0,
+        // Match black at 10% over white. Fill only the remaining alpha
+        // behind the model and shadow, even for parts below the grid.
+        color: 0xe5e5e5,
         transparent: true,
-        opacity: 0.1,
+        blending: CustomBlending,
+        blendSrc: OneMinusDstAlphaFactor,
+        blendDst: OneFactor,
+        depthTest: false,
         side: 2,
         depthWrite: false,
         toneMapped: false,
@@ -2024,6 +2146,7 @@ function finishRun() {
   // Remove "Running..."
   consoleElement.textContent = log.substring(log.indexOf('\n') + 1);
   updateThreeMFButton();
+  endFirstRun();
 }
 
 // The latest model, the script that made it, and the worker that holds it.

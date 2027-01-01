@@ -75,9 +75,14 @@ export interface GLTFMaterial {
    * and uses 10-12 for color.
    *
    * Normals follow transforms only when they come from `calculateNormals()` or
-   * a Mesh input whose corresponding runFlags bit 1 is set. Values supplied
-   * by `setProperties()` remain ordinary properties. In a morph animation, all
-   * normals follow the surface.
+   * a Mesh input whose corresponding runFlags bit 1 is set, or when
+   * `flagNormals(true)` marks values supplied by `setProperties()`. In a morph
+   * animation, all normals follow the surface.
+   *
+   * `NORMAL` is only exported for the parts of a mesh whose normals are
+   * recorded that way. Others, such as the faces cut by a Manifold without
+   * normals, or normals from `setProperties()` without `flagNormals(true)`,
+   * are exported without normals, and viewers draw them flat.
    *
    * Some properties such as `TEXCOORD_0` or `COLOR_0` may be set when importing
    * a model that has a texture or material. An imported model also keeps its

@@ -97,7 +97,10 @@ function startServer() {
     let name = url.pathname.slice(prefix.length);
     if (name === '' || name.endsWith('/')) name += 'index.html';
     requested.push(name);
-    if (held && name.endsWith(held)) return;
+    if (held && name.endsWith(held.file)) {
+      if (!held.until) return;
+      await held.until;
+    }
     const file = resolve(dist, name);
     if (relative(dist, file).startsWith('..')) {
       response.writeHead(403);
@@ -139,9 +142,9 @@ function startServer() {
       renameMenus: on => {
         renamed = on;
       },
-      // Never answer requests for this file, until called with null.
-      hold: file => {
-        held = file;
+      // Hold this file's responses until the promise resolves, if provided.
+      hold: (file, until) => {
+        held = file ? {file, until} : null;
       },
       stop: () => new Promise(resolveStop => {
         for (const socket of sockets) socket.destroy();
@@ -323,12 +326,13 @@ async function newPage(context) {
   return page;
 }
 
-// Open the site in a new profile, and wait until the service worker has taken
-// over and stored every file loaded before it did.
-async function firstVisit(page) {
-  await page.goto(site, {waitUntil: 'domcontentloaded', timeout: 30000});
+// Wait for the service worker to take over and store the page's files and the
+// expected worker WASM files.
+async function firstVisit(
+    page, wasm = ['manifold.wasm', 'esbuild.wasm'], url = site) {
+  await page.goto(url, {waitUntil: 'domcontentloaded', timeout: 30000});
   await waitForEditor(page);
-  await page.waitForFunction(async site => {
+  await page.waitForFunction(async (site, wasm) => {
     if (!navigator.serviceWorker.controller) return false;
     const stored = new Set();
     for (const key of await caches.keys()) {
@@ -339,11 +343,9 @@ async function firstVisit(page) {
     const loaded = performance.getEntriesByType('resource')
                        .map(({name}) => name)
                        .filter(name => name.startsWith(site));
-    // The runtime's worker loads these, so the page may have no entry yet.
-    const wasm = ['manifold.wasm', 'esbuild.wasm'];
     return loaded.every(name => stored.has(name)) &&
         wasm.every(name => [...stored].some(url => url.endsWith(name)));
-  }, {timeout: 30000, polling: 100}, site);
+  }, {timeout: 30000, polling: 100}, site, wasm);
   check(
       await page.evaluate(
           () => performance.getEntriesByType('navigation')[0].type) ===
@@ -367,6 +369,9 @@ const browser = await puppeteer.launch({
 
 try {
   const page = await newPage(browser.defaultBrowserContext());
+  const systemTheme = value =>
+      page.emulateMediaFeatures([{name: 'prefers-color-scheme', value}]);
+  await systemTheme('dark');
   await firstVisit(page);
   // The files the first model needs come before the ones it does not.
   const place = name => server.requested.findIndex(file => file.includes(name));
@@ -421,6 +426,98 @@ try {
       'a shared model did not run without esbuild.wasm');
   server.hold(null);
   await simpleContext.close();
+
+  // The first model is still downloading its data when the SW takes control.
+  const dataContext = await browser.createBrowserContext();
+  const dataVisitor = await newPage(dataContext);
+  const dataFile = 'models/moon.glb';
+  const dataModel =
+      `await (await fetch('${site}${dataFile}')).arrayBuffer();\n` + scripts.good;
+  const dataLink =
+      site + '#v=alpha&' + encodeURIComponent('Data<code>' + dataModel);
+  const compilerUrl = site + 'assets/esbuild.wasm';
+  const compilerCached = url => caches.match(url).then(Boolean);
+  const compilerStarts = [];
+  const dataCdp = await dataVisitor.createCDPSession();
+  dataCdp.on('Network.requestWillBeSent', ({request, wallTime}) => {
+    if (request.url === compilerUrl) compilerStarts.push(wallTime * 1000);
+  });
+  await dataCdp.send('Network.enable');
+  const beforeData = server.requested.length;
+  const data = Promise.withResolvers();
+  server.hold(dataFile, data.promise);
+  await firstVisit(dataVisitor, ['manifold.wasm'], dataLink);
+  check(
+      server.requested.slice(beforeData).includes(dataFile) &&
+          await dataVisitor.$('#compile.cancel') != null,
+      'the first model was not waiting for data');
+  await dataVisitor.$eval('#compile.cancel', button => {
+    const observer = new MutationObserver(() => {
+      if (button.classList.contains('cancel')) return;
+      window.runEndedAt = performance.timeOrigin + performance.now();
+      observer.disconnect();
+    });
+    observer.observe(button, {attributes: true, attributeFilter: ['class']});
+  });
+  // Leave the input pending long enough to catch a delayed eager request.
+  await new Promise(done => setTimeout(done, 7000));
+  data.resolve();
+  server.hold(null);
+  check(await settle(dataVisitor, '') === 'done', 'the data model did not run');
+  await dataVisitor.waitForFunction(
+      compilerCached, {timeout: 30000, polling: 100}, compilerUrl);
+  const runEndedAt = await dataVisitor.evaluate(() => window.runEndedAt);
+  check(
+      compilerStarts.length > 0, 'no compiler request was recorded');
+  check(
+      compilerStarts.every(start => start >= runEndedAt),
+      'esbuild prefetch started while the first model was still downloading');
+  await dataContext.close();
+
+  // Leave the first visit before its run ends, but with the SW installed.
+  const revisitContext = await browser.createBrowserContext();
+  const abandoned = await newPage(revisitContext);
+  server.hold(dataFile);
+  await firstVisit(abandoned, ['manifold.wasm'], dataLink);
+  check(
+      await abandoned.$('#compile.cancel') != null &&
+          !await abandoned.evaluate(compilerCached, compilerUrl),
+      'the first visit did not leave with its run pending and esbuild uncached');
+  await abandoned.close();
+  server.hold(null);
+
+  // A simple run on an already controlled page fills in the missing compiler.
+  const revisit = await newPage(revisitContext);
+  await revisit.evaluateOnNewDocument(() => {
+    window.startedControlled = navigator.serviceWorker.controller != null;
+  });
+  await open(
+      revisit, site + '#v=alpha&' +
+          encodeURIComponent(`Simple<code>${scripts.good}`));
+  check(
+      await revisit.evaluate(() => window.startedControlled),
+      'the revisit did not start under service worker control');
+  check(await settle(revisit, '') === 'done', 'the online revisit did not run');
+  // Still exercise the offline link if the revisit never fills the cache.
+  await revisit.waitForFunction(
+      compilerCached, {timeout: 10000, polling: 100}, compilerUrl)
+      .catch(error => {
+        if (error.name !== 'TimeoutError') throw error;
+      });
+
+  server.setOffline('drop');
+  const named = `import {Manifold} from 'manifold-cad/manifoldCAD';
+export default function make() { return Manifold.cube(2); }
+`;
+  await open(
+      revisit, site + '#v=alpha&' + encodeURIComponent('Named<code>' + named));
+  const result = await settle(revisit, '');
+  check(
+      result === 'done',
+      `offline named default after a controlled revisit: ${result}`);
+  await revisitContext.close();
+  server.setOffline(false);
+
   check(
       !(await consoleNotes(page)).includes('retired'),
       'the newest release says it will be retired');
@@ -482,6 +579,59 @@ try {
       await runtimeOf(page) === newest && await current(page) === 'Intro',
       `first visit opened ${await current(page)} on ${await runtimeOf(page)}`);
   check(await settle(page, '') === 'done', 'Intro did not run');
+
+  // Follow the system until the user chooses a theme.
+  const dark = () => page.$eval(
+      '#theme', button => button.getAttribute('aria-pressed') === 'true');
+  check(await dark(), 'the editor did not start in the system dark theme');
+  await systemTheme('light');
+  await page.waitForSelector(
+      'html[data-theme="light"] #theme[aria-pressed="false"]');
+  const menuColours = () => page.evaluate(() =>
+      ['.header', '.top-edit', '#theme', '#compile:disabled', '#file']
+          .map(selector => {
+            const style = getComputedStyle(document.querySelector(selector));
+            return [style.backgroundColor, style.color, style.boxShadow].join(' ');
+          })
+          .join(';'));
+  // Dividers sit between the menu and viewer shades. The grips stand out
+  // in the opposite direction in each theme.
+  const dividersMatchTheme = isDark => page.evaluate(isDark => {
+    const rgb = (element, pseudo) =>
+        getComputedStyle(element, pseudo).backgroundColor.match(/\d+/g).map(Number);
+    const bar = rgb(document.querySelector('.header'));
+    const viewer = rgb(document.querySelector('#viewer'));
+    return ['#split-x', '#split-y'].every(id => {
+      const divider = document.querySelector(id);
+      const grip = rgb(divider, '::before');
+      return rgb(divider).every((value, i) => isDark ?
+          viewer[i] < value && value < bar[i] && value < grip[i] :
+          viewer[i] > value && value > bar[i] && value > grip[i]);
+    });
+  }, isDark);
+  await page.hover('#theme');
+  const lightMenu = await menuColours();
+  check(await dividersMatchTheme(false), 'unexpected light divider colours');
+  const orbit = () =>
+      page.$eval('#viewer', viewer => viewer.getCameraOrbit().toString());
+  await page.$eval('#viewer', viewer => {
+    viewer.cameraOrbit = '1rad 1rad auto';
+    viewer.jumpCameraToGoal();
+  });
+  const originalOrbit = await orbit();
+  const originalSrc = await viewerSrc(page);
+  const originalCode = await editorCode(page);
+  await page.focus('#theme');
+  await page.keyboard.press('Space');
+  check(await dark(), 'the theme did not change');
+  check(await menuColours() === lightMenu, 'menu colours changed with theme');
+  check(await dividersMatchTheme(true), 'unexpected dark divider colours');
+  check(
+      await viewerSrc(page) === originalSrc &&
+          await orbit() === originalOrbit &&
+          await editorCode(page) === originalCode,
+      'changing theme disturbed the model, camera or code');
+
   await page.evaluate(() => {
     localStorage.setItem('leftPanePercent', 40.5);
     localStorage.setItem('viewerPanePercent', 60);
@@ -494,6 +644,8 @@ try {
       await paneSizes() === '40.5%,60%',
       `the saved panes came back as ${await paneSizes()}`);
   check(await settle(page, '') === 'done', 'Intro did not run after a reload');
+  check(await dark(), 'the manual theme was lost on reload');
+  await page.click('#theme');
   await page.click('#split-x');
   await page.keyboard.press('ArrowRight');
   check(
@@ -1158,6 +1310,18 @@ export default node;`);
   };
   await showAnimation();
   const animated = await viewerSrc(page);
+  const animationTime = () =>
+      page.$eval('#viewer', viewer => viewer.currentTime);
+  await page.click('#scrubber');
+  const pausedTime = await animationTime();
+  check(pausedTime > 0, 'the scrubber did not move the animation');
+  await page.click('#theme');
+  check(
+      await viewerSrc(page) === animated &&
+          await animationTime() === pausedTime &&
+          await page.$eval('#viewer', viewer => viewer.paused),
+      'switching theme disturbed the paused animation');
+  await page.click('#theme');
   await edit(scripts.slow);
   await page.click('#compile');
   await page.click('#compile.cancel');
@@ -1306,6 +1470,12 @@ export const size = spurGear ? length : 7;
 
   // Running out of storage partway through Import leaves no partial copies.
   await choose(page, 'shaft 1/size');
+  const fileAction = () => page.$$eval(
+      '#file-margin > .icon', buttons =>
+          buttons.filter(b => b.offsetWidth).map(b => b.id).join(','));
+  check(
+      await fileAction() === 'import',
+      'Expected only Import on a shared helper');
   const beforeImport = await savedScripts();
   await page.evaluate(() => {
     const set = Storage.prototype.setItem;
@@ -1334,7 +1504,7 @@ export const size = spurGear ? length : 7;
   check(
       imported === 'shaft 2' &&
           (await storedRuntimes(page))[imported] === 'alpha' &&
-          !await page.$eval('#import', b => b.offsetWidth) &&
+          await fileAction() === 'current-edit' &&
           (await editorCode(page)).includes(`// import './unused';`),
       `Import opened ${imported}`);
   await page.reload({waitUntil: 'domcontentloaded'});
